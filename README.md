@@ -4,6 +4,18 @@ A local Python/Streamlit banking simulator for learning and portfolio projects.
 The **chatbot is above the financial dashboard**, so it is the first interactive section after sign-in.
 No real banking services, payment networks or money are connected.
 
+## New chatbot features
+
+- Guest chat for general banking questions, even before signing in.
+- Signed-in chatbot answers from the current simulated account only.
+- Recent transactions, category-level spending and percentage breakdowns.
+- Six quick-question buttons and clearable session chat history.
+- Educational explanations of loans, cards, deposits and transfers.
+- No API key required. Chat is read-only; transactions still require the banking forms.
+- The original filename `appBankingAI.py` is supported as an alternative launch command: `python -m streamlit run appBankingAI.py`.
+
+This local assistant uses deterministic intent routing, not a generative model unless optional OpenAI answers are enabled.
+
 ## Quick start (Windows)
 
 1. Extract the ZIP and open the extracted `FinAssist_Streamlit` folder in VS Code.
@@ -45,6 +57,9 @@ python3 -m venv .venv
 - How much money came in this month?
 - Show monthly expenses
 - What is my net cash flow?
+- Show recent transactions
+- How much did I spend on groceries?
+- What is a debit card?
 - How do I transfer money?
 - How do I view transaction history?
 
@@ -68,7 +83,9 @@ and model availability depend on your OpenAI account.
 ```text
 FinAssist_Streamlit/
 ├── app.py                    # Streamlit UI, chatbot, charts
-├── banking.py                # Database, account logic, offline chatbot
+├── banking.py                # Database and account logic
+├── chatbot.py                # Offline chatbot and intent routing
+├── appBankingAI.py           # Alternate entry point
 ├── requirements.txt          # Python packages
 ├── README.md                 # Instructions
 ├── .streamlit/
@@ -76,7 +93,8 @@ FinAssist_Streamlit/
 │   └── secrets.toml.example  # Optional API settings template
 ├── .gitignore                # Excludes secrets, local database and caches
 └── tests/
-    └── test_banking.py       # Standard-library unit tests
+    ├── test_banking.py       # Standard-library unit tests
+    └── test_chatbot.py       # Chat responses and guest privacy tests
 ```
 
 The database is created automatically under `data/finassist.db`. Stop the app and delete

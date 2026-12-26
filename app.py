@@ -5,7 +5,8 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from banking import Bank, CATEGORIES, chatbot_reply, pounds
+from banking import Bank, CATEGORIES, pounds
+from chatbot import ask, classify
 
 st.set_page_config(page_title="FinAssist | Digital banking", page_icon="🏦", layout="wide")
 st.markdown("""
@@ -42,6 +43,7 @@ def login(account_id):
     st.session_state.uid = account_id
     st.session_state.messages = [{"role": "assistant", "content": "Welcome to FinAssist! Ask me about your balance, monthly spending, cash flow or banking transactions."}]
     st.session_state.pop("prompt", None)
+    st.session_state.pop("guest_messages", None)
     st.session_state.pop("flash", None)
     st.rerun()
 
@@ -52,8 +54,8 @@ def get_secret(name, default=""):
         return os.getenv(name, default)
 
 def answer(question, account, transactions, use_ai):
-    offline = chatbot_reply(question, account, transactions)
-    if not use_ai:
+    offline = ask(question, account, transactions)
+    if not use_ai or classify(question) != "general":
         return offline
     # Do not send account information, balances, chat history or transactions
     # to an external model. Only the current, user-approved general question.
@@ -120,6 +122,20 @@ if st.session_state.uid is None:
                         login(bank.register(name, email_new, password_new))
                     except ValueError as exc:
                         st.error(str(exc))
+    with st.container(border=True):
+        st.subheader("Ask FinAssist")
+        st.caption("Guest chatbot · general banking help only. Sign in to view simulated account information.")
+        if "guest_messages" not in st.session_state:
+            st.session_state.guest_messages = [{"role":"assistant", "content":"Hello! Ask me about cards, loans, transfers or how FinAssist works."}]
+        with st.container(height=220, border=False):
+            for message in st.session_state.guest_messages:
+                with st.chat_message(message["role"]):
+                    st.write(message["content"])
+        guest = st.chat_input("Ask a general banking question…", key="guest_chat", max_chars=500)
+        if guest and guest.strip():
+            st.session_state.guest_messages.extend([{"role":"user","content":guest.strip()}, {"role":"assistant","content":ask(guest.strip())}])
+            st.session_state.guest_messages = st.session_state.guest_messages[-30:]
+            st.rerun()
     st.stop()
 
 uid = st.session_state.uid
@@ -137,7 +153,7 @@ with st.sidebar:
     st.caption("Share only non-sensitive general questions." if key_available else "Offline assistant active. An API key is optional.")
     st.divider()
     if st.button("Sign out", use_container_width=True):
-        for key in ("uid", "messages", "prompt", "flash"):
+        for key in ("uid", "messages", "prompt", "flash", "guest_messages"):
             st.session_state.pop(key, None)
         st.rerun()
     st.caption("Educational simulator · No real money")
@@ -150,27 +166,28 @@ with st.container(border=True):
     head, clear = st.columns([4, 1])
     with head:
         st.subheader("AI Banking Assistant")
-        st.caption("General OpenAI answers enabled" if use_ai else "Online · Offline banking assistant")
+        st.caption("Optional OpenAI answers enabled" if use_ai else "Local banking assistant · No API key required")
     with clear:
         if st.button("Clear chat", use_container_width=True):
             st.session_state.messages = [{"role":"assistant","content":"Hello! How can I help you today?"}]
             st.rerun()
 
     shortcuts = st.columns(3)
-    for i, suggested in enumerate(["Check balance", "Monthly income", "View expenses"]):
-        if shortcuts[i].button(suggested, key=f"quick_{i}", use_container_width=True):
+    for i, suggested in enumerate(["Check balance", "Monthly income", "Spending breakdown", "Recent transactions", "Net cash flow", "How do I transfer money?"]):
+        if shortcuts[i % 3].button(suggested, key=f"quick_{i}", use_container_width=True):
             st.session_state.prompt = suggested
-    with st.container(height=240, border=False):
+    with st.container(height=340, border=False):
         for message in st.session_state.messages:
             with st.chat_message(message["role"]):
                 st.write(message["content"])
-    typed = st.chat_input("Ask FinAssist about your finances…", max_chars=1000)
-    question = typed or st.session_state.pop("prompt", None)
+    typed = st.chat_input("Ask FinAssist about your finances…", key="account_chat", max_chars=1000)
+    suggested_question = st.session_state.pop("prompt", None)
+    question = typed or suggested_question
     if question and question.strip():
         with st.spinner("Getting your answer…"):
             reply = answer(question.strip(), account, transactions, use_ai)
         st.session_state.messages.extend([{"role":"user","content":question.strip()}, {"role":"assistant","content":reply}])
-        st.session_state.messages = st.session_state.messages[-31:]
+        st.session_state.messages = st.session_state.messages[-30:]
         st.rerun()
 
 # Dashboard analytics

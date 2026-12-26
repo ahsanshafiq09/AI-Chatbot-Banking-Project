@@ -197,26 +197,6 @@ class Bank:
                 self._post(con, account_id, value, name, category, uuid.uuid4().hex[:12], stamp)
 
 def chatbot_reply(question, account, transactions):
-    """Deterministic, offline assistant; never performs banking actions."""
-    q = question.lower()
-    month = date.today().strftime("%Y-%m")
-    this_month = [t for t in transactions if t["timestamp"].startswith(month)]
-    if any(w in q for w in ("password", "pin", "security", "fraud", "scam")):
-        return "Never share passwords, PINs or one-time codes in chat. FinAssist uses simulated accounts. For a real security incident, contact your bank using its verified contact details."
-    if any(w in q for w in ("transfer", "send money", "pay someone")):
-        return "Open Money movement → Transfer. Enter an eligible FinAssist account number and an amount, then submit. Demo users can also select a fictional sample payee. Chat cannot move money."
-    if any(w in q for w in ("deposit", "withdraw", "add money")):
-        return "Open Money movement and choose Deposit or Withdrawal. Enter an amount and category before submitting. All funds are simulated; chat cannot execute transactions."
-    if "balance" in q:
-        return f"Your current simulated balance is {pounds(account['balance'])}."
-    if "income" in q or "salary" in q:
-        return f"Money received this month: {pounds(sum(t['amount'] for t in this_month if t['amount'] > 0))}."
-    if any(w in q for w in ("expense", "spend", "spent", "outgoing")):
-        return f"Total money out this month: {pounds(-sum(t['amount'] for t in this_month if t['amount'] < 0))}. See Expense breakdown for categories."
-    if "saving" in q or "cash flow" in q:
-        return f"Your net cash flow this month is {pounds(sum(t['amount'] for t in this_month))}."
-    if "transaction" in q or "history" in q:
-        return "Use Transaction history to view, filter and export your simulated payments as a CSV file."
-    if "account" in q or "sort code" in q:
-        return "Your fictional account details are under Account overview. Never enter real bank details into this demonstration."
-    return "I can check balance, income, expenses and net cash flow or explain deposits, withdrawals, transfers and transaction history. What would you like to know?"
+    """Backward-compatible entry point for the read-only assistant."""
+    from chatbot import ask
+    return ask(question, account, transactions)
