@@ -1,197 +1,296 @@
-import streamlit as st
+"""FinAssist: chatbot-first Streamlit banking demonstration."""
+import os
+from datetime import date
 import pandas as pd
 import plotly.express as px
-from banking import init_db, login, register, account, history, transact, money
-from assistant import answer
+import plotly.graph_objects as go
+import streamlit as st
+from banking import Bank, CATEGORIES, chatbot_reply, pounds
 
-st.set_page_config(page_title="FinAssist | Banking", page_icon="💳", layout="wide")
-init_db()
+st.set_page_config(page_title="FinAssist | Digital banking", page_icon="🏦", layout="wide")
 st.markdown("""
 <style>
-.stApp {background:#f4f7fb;color:#152c42}
-.block-container{max-width:1400px;padding-top:2rem;padding-bottom:3rem}
-[data-testid="stSidebar"]{background:#0c2237}
-[data-testid="stSidebar"] *{color:#eaf1f7}
-[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p{color:#c4d6e5}
-[data-testid="stMetric"]{background:white;padding:20px;border:1px solid #e0e7ef;border-radius:16px;box-shadow:0 3px 14px #203a5610}
-[data-testid="stMetricLabel"]{color:#52697d}
-[data-testid="stChatMessage"]{background:#fff;border:1px solid #e0e7ef;border-radius:14px;padding:13px}
-.stButton button{border-radius:9px;font-weight:650}
-.hero{border-radius:18px;padding:26px 30px;color:#fff;background:linear-gradient(115deg,#102c46,#116a79);margin-bottom:16px}
-.hero p{color:#d8eaf4;font-size:15px;margin:5px 0 0}
-.hero h1{color:white;font-size:30px;margin:0;padding:0}
+    .block-container {max-width: 1240px; padding-top: 2.1rem; padding-bottom: 3rem;}
+    [data-testid="stAppViewContainer"] {background: #f4f7fb;}
+    [data-testid="stMetric"] {background: white; padding: 1rem 1.1rem;
+        border: 1px solid #e4ebf3; border-radius: 14px;}
+    [data-testid="stMetricLabel"] {color: #54677c;}
+    [data-testid="stMetricValue"] {font-weight: 650; color: #16283c;}
+    [data-testid="stChatMessage"] {border-radius: 12px;}
+    div[data-testid="stVerticalBlockBorderWrapper"] {border-radius: 16px;}
+    .brand {font-size: 1.7rem; font-weight: 800; letter-spacing:-.05rem; color:#103a4a;}
+    .brand span {color:#087c72;}
+    .muted {color:#5c7185; font-size:.9rem;}
+    .demo {display:inline-block; background:#d9f1eb; color:#07564e; padding: .25rem .65rem;
+        border-radius: 6px; font-weight:600; font-size:.8rem;}
+    .headerline {display:flex; align-items:center; justify-content:space-between; gap:.7rem; margin-bottom: .6rem;}
+    button[kind="primary"] {background:#087c72; color:white; font-weight:600;}
 </style>
-""",unsafe_allow_html=True)
+""", unsafe_allow_html=True)
 
-if "user_id" not in st.session_state: st.session_state.user_id=None
-if "messages" not in st.session_state: st.session_state.messages=[]
-if st.session_state.user_id is None:
-    st.markdown('<div class="hero"><h1>FinAssist AI Banking</h1><p>Your personal banking assistant · Sandbox edition</p></div>',unsafe_allow_html=True)
-    st.info("Training application only. All money is simulated; do not enter real banking credentials.")
-    c1,c2,c3=st.columns([1,2,1])
-    with c2:
-        sign,create=st.tabs(["Sign in","Create account"])
-        with sign:
-            with st.form("login"):
-                email=st.text_input("Email",value="demo@finassist.local")
-                password=st.text_input("Password",value="DemoBank123!",type="password")
-                submit=st.form_submit_button("Sign in",type="primary",use_container_width=True)
-                if submit:
-                    uid=login(email,password)
-                    if uid:
-                        st.session_state.user_id=uid
-                        st.session_state.messages=[]
-                        st.rerun()
-                    else: st.error("Invalid email or password.")
-            st.caption("The prefilled credentials are for the shared local demonstration account.")
-        with create:
-            with st.form("registration"):
-                name=st.text_input("Full name")
-                new_email=st.text_input("Email address")
-                new_password=st.text_input("Password (10 or more characters)",type="password")
-                if st.form_submit_button("Create demo account",type="primary"):
+@st.cache_resource
+def get_bank():
+    return Bank()
+
+bank = get_bank()
+if "uid" not in st.session_state:
+    st.session_state.uid = None
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+def login(account_id):
+    st.session_state.uid = account_id
+    st.session_state.messages = [{"role": "assistant", "content": "Welcome to FinAssist! Ask me about your balance, monthly spending, cash flow or banking transactions."}]
+    st.session_state.pop("prompt", None)
+    st.session_state.pop("flash", None)
+    st.rerun()
+
+def get_secret(name, default=""):
+    try:
+        return os.getenv(name) or st.secrets.get(name, default)
+    except (FileNotFoundError, KeyError, AttributeError):
+        return os.getenv(name, default)
+
+def answer(question, account, transactions, use_ai):
+    offline = chatbot_reply(question, account, transactions)
+    if not use_ai:
+        return offline
+    # Do not send account information, balances, chat history or transactions
+    # to an external model. Only the current, user-approved general question.
+    sensitive = ("balance", "income", "expense", "spend", "spent", "salary", "transaction", "account", "saving", "cash flow", "password", "pin", "fraud", "scam", "transfer", "withdraw", "deposit")
+    if any(term in question.lower() for term in sensitive):
+        return offline
+    try:
+        from openai import OpenAI
+        client = OpenAI(api_key=get_secret("OPENAI_API_KEY"), timeout=20, max_retries=0)
+        result = client.chat.completions.create(
+            model=get_secret("OPENAI_MODEL", "gpt-4o-mini"),
+            messages=[
+                {"role":"system","content":"You are FinAssist, a simulator's general banking education assistant. You cannot access accounts, balances, transactions or perform banking actions. Give concise general educational answers only. Never request credentials or personal information. Do not give personalized financial or investment recommendations. For real account issues direct users to their bank."},
+                {"role":"user","content":question[:1000]}
+            ],
+            max_tokens=350
+        )
+        return result.choices[0].message.content or offline
+    except Exception:
+        return offline + "\n\n(OpenAI unavailable; offline assistant is active.)"
+
+header, badge = st.columns([4, 1])
+with header:
+    st.markdown('<div class="brand">Fin<span>Assist</span></div><div class="muted">Digital banking assistant</div>', unsafe_allow_html=True)
+with badge:
+    st.markdown('<span class="demo">SIMULATION</span>', unsafe_allow_html=True)
+
+if st.session_state.uid is None:
+    st.title("Your finances, all in one place.")
+    st.write("Explore a simulated banking workspace. No real funds or bank connections are involved.")
+    left, right = st.columns([1, 1], gap="large")
+    with left:
+        with st.container(border=True):
+            st.subheader("Explore FinAssist")
+            st.write("Open a private demo account with sample transactions, a chatbot and interactive financial charts.")
+            if st.button("Launch demo account", type="primary", use_container_width=True):
+                login(bank.demo())
+            st.caption("No sign-up or API key needed.")
+    with right:
+        with st.container(border=True):
+            sign_in, sign_up = st.tabs(["Sign in", "Create account"])
+            with sign_in:
+                with st.form("login"):
+                    email = st.text_input("Email")
+                    password = st.text_input("Password", type="password")
+                    submitted = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+                if submitted:
+                    uid = bank.authenticate(email, password)
+                    if uid is None:
+                        st.error("Incorrect email or password.")
+                    else:
+                        login(uid)
+            with sign_up:
+                with st.form("register"):
+                    name = st.text_input("Display name", max_chars=80)
+                    email_new = st.text_input("Demo email", max_chars=254, help="Use fictional details for this training project.")
+                    password_new = st.text_input("Password (at least 10 characters)", type="password", max_chars=128)
+                    confirmation = st.text_input("Confirm password", type="password", max_chars=128)
+                    register = st.form_submit_button("Create simulated account", type="primary", use_container_width=True)
+                if register:
                     try:
-                        st.session_state.user_id=register(name,new_email,new_password)
-                        st.session_state.messages=[]
-                        st.rerun()
-                    except ValueError as e: st.error(str(e))
+                        if password_new != confirmation:
+                            raise ValueError("Passwords do not match.")
+                        login(bank.register(name, email_new, password_new))
+                    except ValueError as exc:
+                        st.error(str(exc))
     st.stop()
 
-uid=st.session_state.user_id
-user=account(uid)
-tx=history(uid)
+uid = st.session_state.uid
+account = bank.account(uid)
+transactions = bank.transactions(uid)
 
 with st.sidebar:
-    st.title("FinAssist")
-    st.caption("AI BANKING · SANDBOX")
+    st.header("FinAssist")
+    st.write(account["name"])
+    st.caption("Demo customer" if account["demo"] else "Simulated current account")
     st.divider()
-    st.write(user["name"])
-    st.caption("Demo current account")
-    st.code(user["account"],language=None)
-    page=st.radio("Workspace",["Overview","Banking operations","Transactions","Analytics"],label_visibility="collapsed")
+    st.markdown("**AI assistant settings**")
+    key_available = bool(get_secret("OPENAI_API_KEY"))
+    use_ai = st.checkbox("Enable optional OpenAI answers", disabled=not key_available, value=False, help="Only general questions may be sent to the configured API.")
+    st.caption("Share only non-sensitive general questions." if key_available else "Offline assistant active. An API key is optional.")
     st.divider()
-    st.caption("Simulated GBP accounts only. No connection to a bank.")
-    if st.button("Sign out",use_container_width=True):
-        st.session_state.user_id=None
-        st.session_state.messages=[]
+    if st.button("Sign out", use_container_width=True):
+        for key in ("uid", "messages", "prompt", "flash"):
+            st.session_state.pop(key, None)
         st.rerun()
+    st.caption("Educational simulator · No real money")
 
-st.markdown('<div class="hero"><h1>FinAssist AI Banking</h1><p>Manage your simulated account and explore your finances.</p></div>',unsafe_allow_html=True)
-if "notice" in st.session_state:
-    st.success(st.session_state.pop("notice"))
-    
-def metrics():
-    a,b,c,d=st.columns(4)
-    a.metric("Available balance",money(user["balance"]))
-    b.metric("Total incoming",money(sum(t["amount"] for t in tx if t["amount"]>0)))
-    c.metric("Total outgoing",money(-sum(t["amount"] for t in tx if t["amount"]<0)))
-    d.metric("Transactions",len(tx))
+st.title("Your banking dashboard")
+st.caption("Welcome back, " + account["name"] + " · GBP current account")
 
-def chat():
-    st.subheader("AI banking assistant")
-    st.caption("Offline AI intent classification · Answers use your recorded demo transactions.")
-    if not st.session_state.messages:
-        st.session_state.messages=[{"role":"assistant","content":"Welcome to FinAssist! Ask me about your balance, spending, income, transactions or banking operations."}]
-    def ask(q):
-        st.session_state.messages.extend([{"role":"user","content":q},{"role":"assistant","content":answer(q,user,tx)}])
-    quick=st.columns(3)
-    if quick[0].button("Check balance",use_container_width=True): ask("What is my balance?")
-    if quick[1].button("Spending summary",use_container_width=True): ask("How much did I spend?")
-    if quick[2].button("Recent transactions",use_container_width=True): ask("Show recent transactions")
-    with st.container(height=330):
-        for msg in st.session_state.messages:
-            with st.chat_message(msg["role"]): st.markdown(msg["content"])
-    with st.form("chat_prompt",clear_on_submit=True):
-        q=st.text_input("Ask FinAssist",placeholder="How much money do I have?",label_visibility="collapsed",max_chars=500)
-        if st.form_submit_button("Send message",type="primary") and q.strip():
-            ask(q.strip())
+# Chatbot is deliberately the first functional section, above metrics and charts.
+with st.container(border=True):
+    head, clear = st.columns([4, 1])
+    with head:
+        st.subheader("AI Banking Assistant")
+        st.caption("General OpenAI answers enabled" if use_ai else "Online · Offline banking assistant")
+    with clear:
+        if st.button("Clear chat", use_container_width=True):
+            st.session_state.messages = [{"role":"assistant","content":"Hello! How can I help you today?"}]
             st.rerun()
 
-def table():
-    if not tx:
-        st.info("No transactions yet. Make a simulated deposit to get started.")
-        return
-    df=pd.DataFrame(tx).iloc[::-1].copy()
-    query=st.text_input("Search transactions",placeholder="Search description, category or type")
-    kind=st.selectbox("Transaction type",["All"]+sorted(df.kind.unique().tolist()))
-    if query.strip():
-        df=df[df[["description","category","kind"]].astype(str).apply(lambda col:col.str.contains(query,case=False,regex=False)).any(axis=1)]
-    if kind!="All": df=df[df.kind==kind]
-    export=df.rename(columns={"amount":"amount_pence","balance_after":"balance_after_pence"})
-    show=df.assign(amount=df.amount.map(money),balance_after=df.balance_after.map(money))
-    st.dataframe(show.rename(columns={"date":"Date","kind":"Type","description":"Description","category":"Category","amount":"Amount","balance_after":"Balance after"}),hide_index=True,use_container_width=True)
-    st.download_button("Export transactions (CSV)",export.to_csv(index=False).encode(),file_name="finassist_transactions.csv",mime="text/csv")
+    shortcuts = st.columns(3)
+    for i, suggested in enumerate(["Check balance", "Monthly income", "View expenses"]):
+        if shortcuts[i].button(suggested, key=f"quick_{i}", use_container_width=True):
+            st.session_state.prompt = suggested
+    with st.container(height=240, border=False):
+        for message in st.session_state.messages:
+            with st.chat_message(message["role"]):
+                st.write(message["content"])
+    typed = st.chat_input("Ask FinAssist about your finances…", max_chars=1000)
+    question = typed or st.session_state.pop("prompt", None)
+    if question and question.strip():
+        with st.spinner("Getting your answer…"):
+            reply = answer(question.strip(), account, transactions, use_ai)
+        st.session_state.messages.extend([{"role":"user","content":question.strip()}, {"role":"assistant","content":reply}])
+        st.session_state.messages = st.session_state.messages[-31:]
+        st.rerun()
 
-def charts():
-    if not tx:
-        st.info("Charts appear once you make transactions.")
-        return
-    df=pd.DataFrame(tx)
-    df["Date"]=pd.to_datetime(df.date)
-    df["Amount"]=df.amount/100
-    df["Balance"]=df.balance_after/100
-    df["Month"]=df.Date.dt.strftime("%Y-%m")
-    df["Incoming"]=df.Amount.clip(lower=0)
-    df["Outgoing"]=(-df.Amount).clip(lower=0)
-    left,right=st.columns(2)
-    with left:
-        st.subheader("Cash flow")
-        monthly=df.groupby("Month",as_index=False)[["Incoming","Outgoing"]].sum()
-        fig=px.bar(monthly,x="Month",y=["Incoming","Outgoing"],barmode="group",color_discrete_sequence=["#0e928c","#ec9b47"],labels={"value":"GBP (£)","variable":"Cash flow"})
-        fig.update_layout(legend_title_text="",margin=dict(l=8,r=8,t=12,b=8))
-        st.plotly_chart(fig,use_container_width=True)
-    with right:
-        st.subheader("Spending by category")
-        spend=df[df.Amount<0].assign(Spent=lambda x:-x.Amount).groupby("category",as_index=False).Spent.sum()
-        if spend.empty: st.info("No outgoing transactions recorded.")
-        else:
-            fig=px.pie(spend,names="category",values="Spent",hole=.58,color_discrete_sequence=["#106d82","#24a89c","#e0a14d","#667fc1","#b777ae","#8ca0af"])
-            fig.update_traces(textposition="inside",textinfo="percent")
-            fig.update_layout(margin=dict(l=8,r=8,t=12,b=8))
-            st.plotly_chart(fig,use_container_width=True)
-    st.subheader("Account balance trend")
-    daily=df.groupby("Date",as_index=False).Balance.last().sort_values("Date")
-    fig=px.area(daily,x="Date",y="Balance",markers=True,color_discrete_sequence=["#087d8b"],labels={"Balance":"Balance (£)"})
-    fig.update_layout(margin=dict(l=8,r=8,t=12,b=8))
-    st.plotly_chart(fig,use_container_width=True)
+# Dashboard analytics
+st.subheader("Account overview")
+this_month = date.today().strftime("%Y-%m")
+monthly = [t for t in transactions if t["timestamp"].startswith(this_month)]
+income = sum(t["amount"] for t in monthly if t["amount"] > 0)
+expenses = -sum(t["amount"] for t in monthly if t["amount"] < 0)
+for column, label, value in zip(st.columns(4),
+    ["Available balance", "Money in · This month", "Money out · This month", "Net cash flow · This month"],
+    [account["balance"], income, expenses, income-expenses]):
+    column.metric(label, pounds(value))
+st.caption(f"Simulated sort code: 00-00-00  |  Demo account number: {account['account_no']}")
 
-def operations():
-    st.subheader("Banking operations")
-    st.info("These operations update your local demo account only.")
-    kind=st.radio("Operation",["Deposit","Withdrawal","Transfer"],horizontal=True)
-    with st.form("bank_operation"):
-        amount=st.text_input("Amount (£)",placeholder="100.00")
-        category="Other"
-        dest=None
-        desc=""
-        if kind=="Transfer":
-            dest=st.text_input("Recipient account number",placeholder="10000002")
-            st.caption("Demo recipient: 10000002")
-        else:
-            desc=st.text_input("Description",max_chars=120)
-            if kind=="Withdrawal": category=st.selectbox("Category",["Groceries","Housing","Transport","Bills","Lifestyle","Other"])
-        confirmed=st.checkbox("I confirm this simulated transaction")
-        if st.form_submit_button(f"Confirm {kind.lower()}",type="primary"):
-            if not confirmed: st.warning("Please confirm before continuing.")
+if st.session_state.get("flash"):
+    st.success(st.session_state.pop("flash"))
+
+def submit_action(action):
+    try:
+        action()
+        st.session_state.flash = "Simulated transaction completed successfully."
+        st.rerun()
+    except ValueError as exc:
+        st.error(str(exc))
+
+with st.container(border=True):
+    st.subheader("Money movement")
+    deposit_tab, withdraw_tab, transfer_tab = st.tabs(["Deposit", "Withdrawal", "Transfer"])
+    with deposit_tab:
+        with st.form("deposit"):
+            a, b, c = st.columns([1, 1, 2])
+            amount = a.text_input("Amount (£)", placeholder="100.00")
+            category = b.selectbox("Category", ["Deposit", "Salary", "Other"])
+            desc = c.text_input("Description", value="Deposit", max_chars=120)
+            submitted = st.form_submit_button("Deposit simulated funds", type="primary")
+        if submitted:
+            submit_action(lambda: bank.deposit(uid, amount, category, desc))
+    with withdraw_tab:
+        with st.form("withdraw"):
+            a,b,c = st.columns([1, 1, 2])
+            amount_out = a.text_input("Amount (£)", placeholder="25.00")
+            category_out = b.selectbox("Category", ["Withdrawal", "Housing", "Groceries", "Shopping", "Transport", "Bills", "Entertainment", "Other"])
+            desc_out = c.text_input("Description", value="Withdrawal", max_chars=120)
+            submitted = st.form_submit_button("Withdraw simulated funds", type="primary")
+        if submitted:
+            submit_action(lambda: bank.withdraw(uid, amount_out, category_out, desc_out))
+    with transfer_tab:
+        sample = st.checkbox("Use a fictional sample payee", value=True) if account["demo"] else False
+        with st.form("transfer"):
+            a,b,c = st.columns([1, 1, 2])
+            transfer_amount = a.text_input("Amount (£)", placeholder="50.00")
+            recipient_no = b.text_input("FinAssist account number", disabled=sample, max_chars=8)
+            reference = c.text_input("Payment reference", value="Payment", max_chars=80)
+            submitted = st.form_submit_button("Submit simulated transfer", type="primary")
+        if submitted:
+            submit_action(lambda: bank.transfer(uid, transfer_amount, None if sample else recipient_no, reference))
+        st.caption("Transfers work only within this local simulator. No external payment network is connected.")
+
+# Financial visualisations
+st.subheader("Financial analytics")
+if transactions:
+    df = pd.DataFrame(transactions)
+    df["date"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["month"] = df["date"].dt.strftime("%Y-%m")
+    df["amount_gbp"] = df["amount"] / 100
+    df["balance_gbp"] = df["balance_after"] / 100
+    months = pd.period_range(end=pd.Timestamp(date.today()), periods=6, freq="M").astype(str)
+    flow = pd.DataFrame({"Month": months})
+    flow["Money in"] = flow["Month"].map(df[df.amount > 0].groupby("month").amount_gbp.sum()).fillna(0)
+    flow["Money out"] = flow["Month"].map(-df[df.amount < 0].groupby("month").amount_gbp.sum()).fillna(0)
+    bar = go.Figure([go.Bar(name="Money in", x=flow.Month, y=flow["Money in"], marker_color="#087c72"),
+                     go.Bar(name="Money out", x=flow.Month, y=flow["Money out"], marker_color="#83a2c2")])
+    bar.update_layout(barmode="group", height=340, margin=dict(l=8,r=8,t=15,b=10), legend=dict(orientation="h",yanchor="bottom",y=1.01), yaxis_tickprefix="£", xaxis=dict(type="category"))
+    chart1, chart2 = st.columns([3,2])
+    with chart1:
+        with st.container(border=True):
+            st.markdown("**Cash flow · Last six months**")
+            st.plotly_chart(bar, use_container_width=True, config={"displayModeBar":False})
+    with chart2:
+        with st.container(border=True):
+            st.markdown("**Expense breakdown · This month**")
+            spend = df[(df.amount < 0) & (df.month == this_month)].groupby("category", as_index=False).amount_gbp.sum()
+            if spend.empty:
+                st.info("No outgoing transactions this month.")
             else:
-                try:
-                    balance=transact(uid,kind,amount,desc,category,dest)
-                    st.session_state.notice=f"{kind} successful. New balance: {money(balance)}."
-                    st.rerun()
-                except ValueError as e: st.error(str(e))
+                spend["amount_gbp"] *= -1
+                pie = px.pie(spend, names="category", values="amount_gbp", hole=.5, color_discrete_sequence=["#087c72","#449c95","#83a2c2","#e9b96d","#df887a","#636b9e","#9eacb8"])
+                pie.update_traces(textinfo="percent", hovertemplate="%{label}: £%{value:,.2f}<extra></extra>")
+                pie.update_layout(height=340, margin=dict(l=5,r=5,t=10,b=10), legend=dict(orientation="h", y=-.08))
+                st.plotly_chart(pie, use_container_width=True, config={"displayModeBar":False})
+    with st.container(border=True):
+        st.markdown("**Balance history · All transactions**")
+        ordered = df.sort_values("date", kind="stable")
+        line = px.line(ordered, x="date", y="balance_gbp", markers=True, color_discrete_sequence=["#087c72"])
+        line.update_layout(height=260, margin=dict(l=10,r=10,t=10,b=5), yaxis_tickprefix="£", xaxis_title=None, yaxis_title="Balance")
+        line.update_traces(hovertemplate="%{x|%d %b %Y}: £%{y:,.2f}<extra></extra>")
+        st.plotly_chart(line, use_container_width=True, config={"displayModeBar":False})
 
-if page=="Overview":
-    chat()
-    st.divider()
-    metrics()
-    charts()
-elif page=="Banking operations":
-    metrics()
-    operations()
-elif page=="Transactions":
-    metrics()
-    st.subheader("Transaction history")
-    table()
+    with st.container(border=True):
+        st.subheader("Transaction history")
+        filters = st.columns([2, 1])
+        query = filters[0].text_input("Search transactions", placeholder="Description or reference")
+        category_filter = filters[1].selectbox("Category filter", ["All"] + sorted(df.category.unique().tolist()))
+        shown = df.copy()
+        if query:
+            shown = shown[shown.description.str.contains(query, case=False, regex=False) | shown.reference.str.contains(query, case=False, regex=False)]
+        if category_filter != "All":
+            shown = shown[shown.category == category_filter]
+        shown = shown.sort_values("date", ascending=False, kind="stable")
+        export = pd.DataFrame({
+            "Date":shown.date.dt.strftime("%Y-%m-%d %H:%M UTC"), "Description":shown.description,
+            "Category":shown.category,"Amount (£)":shown.amount_gbp,"Balance (£)":shown.balance_gbp,"Reference":shown.reference
+        })
+        st.dataframe(export, hide_index=True, use_container_width=True,
+                     column_config={"Amount (£)":st.column_config.NumberColumn(format="£%.2f"), "Balance (£)":st.column_config.NumberColumn(format="£%.2f")})
+        # Prevent spreadsheet formulas in exported user-supplied descriptions.
+        csv_export = export.copy()
+        csv_export["Description"] = csv_export["Description"].map(lambda v: "'" + v if v.lstrip().startswith(("=", "+", "-", "@", "\\t", "\\r")) else v)
+        st.download_button("Export filtered transactions (.csv)", csv_export.to_csv(index=False).encode("utf-8"), file_name="finassist_transactions.csv", mime="text/csv")
 else:
-    metrics()
-    charts()
+    st.info("No transactions yet. Deposit simulated funds to populate your financial charts and history.")
+
+st.caption("FinAssist is a local training and portfolio project. It is not a bank and is not designed for production financial services.")

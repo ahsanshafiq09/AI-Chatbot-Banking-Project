@@ -1,133 +1,222 @@
-"""SQLite-backed simulated banking, using integer pence for every operation."""
-import sqlite3, hashlib, secrets, re
+"""SQLite-backed banking simulator. All currency is stored as integer pence."""
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
+import hashlib
+import hmac
+import os
 from pathlib import Path
-from datetime import datetime, timezone
+import re
+import secrets
+import sqlite3
+import uuid
 
-DB = Path(__file__).parent / "data" / "finassist.db"
+CATEGORIES = ("Salary", "Housing", "Groceries", "Shopping", "Transport", "Bills", "Entertainment", "Transfer", "Deposit", "Withdrawal", "Other")
+MAX_PENCE = 100_000_000
+DEFAULT_DB = Path(os.environ.get("FINASSIST_DB", Path(__file__).parent / "data" / "finassist.db"))
 
-def connect(path=DB):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    return db
+def pounds(value):
+    return f"{'−' if value < 0 else ''}£{abs(value) / 100:,.2f}"
 
-def password_hash(password, salt=None):
-    salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 310000).hex()
-    return f"{salt}:{digest}"
-
-def check_password(password, saved):
-    return secrets.compare_digest(password_hash(password, saved.split(":")[0]), saved)
-
-def init_db(path=DB):
-    with connect(path) as db:
-        db.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-          id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
-          password TEXT NOT NULL, account TEXT UNIQUE NOT NULL, balance INTEGER NOT NULL CHECK(balance>=0)
-        );
-        CREATE TABLE IF NOT EXISTS transactions (
-          id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-          date TEXT NOT NULL, kind TEXT NOT NULL, description TEXT NOT NULL,
-          category TEXT NOT NULL, amount INTEGER NOT NULL, balance_after INTEGER NOT NULL
-        );
-        """)
-        if not db.execute("SELECT 1 FROM users WHERE email=?", ("demo@finassist.local",)).fetchone():
-            cursor = db.execute("INSERT INTO users(name,email,password,account,balance) VALUES(?,?,?,?,?)",
-                ("Alex Morgan","demo@finassist.local",password_hash("DemoBank123!"),"10000001",245080))
-            uid = cursor.lastrowid
-            seed = [
-                ("2026-12-01","Deposit","Salary","Income",320000),
-                ("2026-12-02","Withdrawal","Rent","Housing",-85000),
-                ("2026-12-04","Withdrawal","Supermarket","Groceries",-8650),
-                ("2026-12-07","Withdrawal","Transport card","Transport",-4200),
-                ("2026-12-11","Withdrawal","Internet & phone","Bills",-6390),
-                ("2026-12-15","Deposit","Refund","Other income",12500),
-                ("2026-12-18","Withdrawal","Dining","Lifestyle",-5180),
-                ("2026-12-23","Withdrawal","Groceries","Groceries",-3000),
-            ]
-            balance = 0
-            for date, kind, desc, cat, amt in seed:
-                balance += amt
-                db.execute("INSERT INTO transactions(user_id,date,kind,description,category,amount,balance_after) VALUES(?,?,?,?,?,?,?)",
-                    (uid,date,kind,desc,cat,amt,balance))
-            db.execute("UPDATE users SET balance=? WHERE id=?", (balance,uid))
-        if not db.execute("SELECT 1 FROM users WHERE account='10000002'").fetchone():
-            db.execute("INSERT INTO users(name,email,password,account,balance) VALUES(?,?,?,?,0)",
-                ("Jamie Taylor","recipient@finassist.local",password_hash(secrets.token_urlsafe(24)),"10000002"))
-
-def register(name,email,password,path=DB):
-    name,email = name.strip(),email.strip().lower()
-    if not 2 <= len(name) <= 80 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email) or len(email)>254 or not 10<=len(password)<=128:
-        raise ValueError("Use a valid name, email and password of 10–128 characters.")
+def pence(value):
     try:
-        with connect(path) as db:
-            account = str(20000000+secrets.randbelow(80000000))
-            while db.execute("SELECT 1 FROM users WHERE account=?",(account,)).fetchone():
-                account = str(20000000+secrets.randbelow(80000000))
-            cur = db.execute("INSERT INTO users(name,email,password,account,balance) VALUES(?,?,?,?,0)",
-                (name,email,password_hash(password),account))
-            return cur.lastrowid
-    except sqlite3.IntegrityError:
-        raise ValueError("An account with this email already exists.") from None
+        number = Decimal(str(value))
+        if not number.is_finite() or number <= 0 or number > Decimal(MAX_PENCE) / 100 or number != number.quantize(Decimal("0.01")):
+            raise ValueError
+        return int(number * 100)
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError("Enter a positive amount of up to £1,000,000, with at most two decimal places.") from None
 
-def login(email,password,path=DB):
-    with connect(path) as db:
-        user = db.execute("SELECT * FROM users WHERE email=?",(email.strip().lower(),)).fetchone()
-        return user["id"] if user and check_password(password,user["password"]) else None
+def _password(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000)
 
-def account(user_id,path=DB):
-    with connect(path) as db:
-        row = db.execute("SELECT id,name,email,account,balance FROM users WHERE id=?",(user_id,)).fetchone()
-        if row is None: raise ValueError("Account not found.")
+class Bank:
+    def __init__(self, db=DEFAULT_DB):
+        self.path = Path(db)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as con:
+            con.executescript("""
+                CREATE TABLE IF NOT EXISTS accounts (
+                    id INTEGER PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    name TEXT NOT NULL,
+                    account_no TEXT UNIQUE NOT NULL,
+                    salt BLOB NOT NULL,
+                    password_hash BLOB NOT NULL,
+                    balance INTEGER NOT NULL DEFAULT 0 CHECK(balance >= 0),
+                    demo INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id INTEGER PRIMARY KEY,
+                    account_id INTEGER NOT NULL REFERENCES accounts(id),
+                    timestamp TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    amount INTEGER NOT NULL CHECK(amount <> 0),
+                    balance_after INTEGER NOT NULL CHECK(balance_after >= 0),
+                    reference TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS tx_account ON transactions(account_id, id);
+            """)
+
+    @contextmanager
+    def connect(self):
+        con = sqlite3.connect(self.path, timeout=15)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield con
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def register(self, name, email, password, demo=False):
+        name, email = name.strip(), email.strip().lower()
+        if not 1 <= len(name) <= 80:
+            raise ValueError("Enter a name between 1 and 80 characters.")
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
+            raise ValueError("Enter a valid email address.")
+        if not 10 <= len(password) <= 128:
+            raise ValueError("Use a password between 10 and 128 characters.")
+        salt = secrets.token_bytes(16)
+        digest = _password(password, salt)
+        try:
+            with self.connect() as con:
+                con.execute("BEGIN IMMEDIATE")
+                while True:
+                    account_no = str(secrets.randbelow(90_000_000) + 10_000_000)
+                    if not con.execute("SELECT 1 FROM accounts WHERE account_no=?", (account_no,)).fetchone():
+                        break
+                cursor = con.execute("INSERT INTO accounts(email,name,account_no,salt,password_hash,demo) VALUES(?,?,?,?,?,?)", (email,name,account_no,salt,digest,int(demo)))
+                account_id = cursor.lastrowid
+                if demo:
+                    self._seed(con, account_id)
+                return account_id
+        except sqlite3.IntegrityError:
+            raise ValueError("An account with those details already exists.") from None
+
+    def demo(self):
+        return self.register("Demo Customer", f"{uuid.uuid4().hex}@demo.invalid", secrets.token_urlsafe(24), demo=True)
+
+    def authenticate(self, email, password):
+        if len(password) > 128:
+            return None
+        with self.connect() as con:
+            row = con.execute("SELECT id,salt,password_hash,demo FROM accounts WHERE email=?", (email.strip().lower(),)).fetchone()
+        salt = row["salt"] if row else bytes(16)
+        actual = _password(password, salt)
+        expected = row["password_hash"] if row else bytes(32)
+        if hmac.compare_digest(actual, expected) and row and not row["demo"]:
+            return row["id"]
+        return None
+
+    def account(self, account_id):
+        with self.connect() as con:
+            row = con.execute("SELECT id,name,account_no,balance,demo FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not row:
+            raise ValueError("Account not found.")
         return dict(row)
 
-def history(user_id,path=DB):
-    with connect(path) as db:
-        return [dict(r) for r in db.execute("SELECT date,kind,description,category,amount,balance_after FROM transactions WHERE user_id=? ORDER BY id",(user_id,))]
+    def transactions(self, account_id):
+        with self.connect() as con:
+            return [dict(r) for r in con.execute("SELECT timestamp,description,category,amount,balance_after,reference FROM transactions WHERE account_id=? ORDER BY id", (account_id,))]
 
-def pennies(amount):
-    try:
-        value=Decimal(str(amount))
-        if not value.is_finite() or value<=0 or value>Decimal("1000000") or value!=value.quantize(Decimal(".01")):
-            raise ValueError
-        return int(value*100)
-    except (InvalidOperation,ValueError):
-        raise ValueError("Enter an amount from £0.01 to £1,000,000, with at most two decimal places.") from None
+    @staticmethod
+    def _post(con, account_id, amount, description, category, reference, timestamp=None):
+        if category not in CATEGORIES or not 1 <= len(description.strip()) <= 120:
+            raise ValueError("Select a category and enter a description (1–120 characters).")
+        row = con.execute("SELECT balance FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not row:
+            raise ValueError("Account not found.")
+        balance = row["balance"] + amount
+        if balance < 0:
+            raise ValueError("Insufficient funds.")
+        con.execute("UPDATE accounts SET balance=? WHERE id=?", (balance, account_id))
+        con.execute("INSERT INTO transactions(account_id,timestamp,description,category,amount,balance_after,reference) VALUES(?,?,?,?,?,?,?)",
+                    (account_id, timestamp or datetime.now(timezone.utc).isoformat(), description.strip(), category, amount, balance, reference))
+        return balance
 
-def money(pence):
-    return f"£{pence/100:,.2f}"
+    def deposit(self, account_id, amount, category="Deposit", description="Deposit"):
+        if category not in ("Salary", "Deposit", "Other"):
+            raise ValueError("Invalid deposit category.")
+        with self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            return self._post(con, account_id, pence(amount), description, category, uuid.uuid4().hex[:12])
 
-def transact(user_id, kind, amount, description="", category="Other", destination=None, path=DB):
-    if kind not in ("Deposit","Withdrawal","Transfer"): raise ValueError("Unsupported operation.")
-    if kind == "Withdrawal" and category not in ("Groceries","Housing","Transport","Bills","Lifestyle","Other"):
-        raise ValueError("Invalid expense category.")
-    amt=pennies(amount)
-    date=datetime.now(timezone.utc).date().isoformat()
-    with connect(path) as db:
-        db.execute("BEGIN IMMEDIATE")
-        user=db.execute("SELECT * FROM users WHERE id=?",(user_id,)).fetchone()
-        if not user: raise ValueError("Account not found.")
-        delta=amt if kind=="Deposit" else -amt
-        new=user["balance"]+delta
-        if new<0: raise ValueError("Insufficient funds.")
-        recipient=None
-        if kind=="Transfer":
-            recipient=db.execute("SELECT * FROM users WHERE account=?",(str(destination).strip(),)).fetchone()
-            if not recipient or recipient["id"]==user_id: raise ValueError("Choose a valid different FinAssist account.")
-            category="Transfers"
-            description=f"To {recipient['name']} · {recipient['account']}"
-        elif kind=="Deposit": category="Income"
-        desc=(description.strip() or kind)[:120]
-        db.execute("UPDATE users SET balance=? WHERE id=?",(new,user_id))
-        db.execute("INSERT INTO transactions(user_id,date,kind,description,category,amount,balance_after) VALUES(?,?,?,?,?,?,?)",
-                   (user_id,date,kind,desc,category,delta,new))
-        if recipient:
-            received=recipient["balance"]+amt
-            db.execute("UPDATE users SET balance=? WHERE id=?",(received,recipient["id"]))
-            db.execute("INSERT INTO transactions(user_id,date,kind,description,category,amount,balance_after) VALUES(?,?,?,?,?,?,?)",
-                       (recipient["id"],date,"Transfer received",f"From {user['name']}","Transfers received",amt,received))
-        return new
+    def withdraw(self, account_id, amount, category="Withdrawal", description="Withdrawal"):
+        if category in ("Salary", "Deposit", "Transfer") or category not in CATEGORIES:
+            raise ValueError("Invalid withdrawal category.")
+        with self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            return self._post(con, account_id, -pence(amount), description, category, uuid.uuid4().hex[:12])
+
+    def transfer(self, account_id, amount, recipient_no=None, reference="Payment"):
+        value = pence(amount)
+        if not 1 <= len(reference.strip()) <= 80:
+            raise ValueError("Enter a payment reference (1–80 characters).")
+        with self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            source = con.execute("SELECT id,account_no,demo FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if not source:
+                raise ValueError("Account not found.")
+            ref = uuid.uuid4().hex[:12]
+            if recipient_no is None:
+                if not source["demo"]:
+                    raise ValueError("External sample transfers are only available in demo mode.")
+                return self._post(con, account_id, -value, f"Sample payee: {reference}", "Transfer", ref)
+            recipient = con.execute("SELECT id,demo,account_no FROM accounts WHERE account_no=?", (recipient_no.strip(),)).fetchone()
+            if not recipient or recipient["demo"] != source["demo"]:
+                raise ValueError("Recipient is not an eligible FinAssist account.")
+            if recipient["id"] == source["id"]:
+                raise ValueError("Choose an account other than your own.")
+            balance = self._post(con, account_id, -value, f"To ••{recipient['account_no'][-4:]}: {reference}", "Transfer", ref)
+            self._post(con, recipient["id"], value, f"From ••{source['account_no'][-4:]}: {reference}", "Transfer", ref)
+            return balance
+
+    def _seed(self, con, account_id):
+        today = date.today()
+        current = today.year * 12 + today.month - 1
+        for i in range(6):
+            year, month0 = divmod(current - 5 + i, 12)
+            month = month0 + 1
+            items = [
+                ("Monthly salary", "Salary", 350000, 1),
+                ("Rent", "Housing", -103500, 2),
+                ("Groceries", "Groceries", -34500 - i * 500, 4),
+                ("Shopping", "Shopping", -46000 + i * 300, 8),
+                ("Transport", "Transport", -23000, 12),
+                ("Utilities", "Bills", -23000, 18),
+            ]
+            for name, category, value, day in items:
+                if i == 5 and day > today.day:
+                    continue
+                stamp = datetime(year, month, day, 10, tzinfo=timezone.utc).isoformat()
+                self._post(con, account_id, value, name, category, uuid.uuid4().hex[:12], stamp)
+
+def chatbot_reply(question, account, transactions):
+    """Deterministic, offline assistant; never performs banking actions."""
+    q = question.lower()
+    month = date.today().strftime("%Y-%m")
+    this_month = [t for t in transactions if t["timestamp"].startswith(month)]
+    if any(w in q for w in ("password", "pin", "security", "fraud", "scam")):
+        return "Never share passwords, PINs or one-time codes in chat. FinAssist uses simulated accounts. For a real security incident, contact your bank using its verified contact details."
+    if any(w in q for w in ("transfer", "send money", "pay someone")):
+        return "Open Money movement → Transfer. Enter an eligible FinAssist account number and an amount, then submit. Demo users can also select a fictional sample payee. Chat cannot move money."
+    if any(w in q for w in ("deposit", "withdraw", "add money")):
+        return "Open Money movement and choose Deposit or Withdrawal. Enter an amount and category before submitting. All funds are simulated; chat cannot execute transactions."
+    if "balance" in q:
+        return f"Your current simulated balance is {pounds(account['balance'])}."
+    if "income" in q or "salary" in q:
+        return f"Money received this month: {pounds(sum(t['amount'] for t in this_month if t['amount'] > 0))}."
+    if any(w in q for w in ("expense", "spend", "spent", "outgoing")):
+        return f"Total money out this month: {pounds(-sum(t['amount'] for t in this_month if t['amount'] < 0))}. See Expense breakdown for categories."
+    if "saving" in q or "cash flow" in q:
+        return f"Your net cash flow this month is {pounds(sum(t['amount'] for t in this_month))}."
+    if "transaction" in q or "history" in q:
+        return "Use Transaction history to view, filter and export your simulated payments as a CSV file."
+    if "account" in q or "sort code" in q:
+        return "Your fictional account details are under Account overview. Never enter real bank details into this demonstration."
+    return "I can check balance, income, expenses and net cash flow or explain deposits, withdrawals, transfers and transaction history. What would you like to know?"
